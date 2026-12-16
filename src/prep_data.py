@@ -118,7 +118,7 @@ def main():
     parser.add_argument("--bpe_docs", type=int, default=50000)
     parser.add_argument("--val_docs", type=int, default=5000)
     parser.add_argument("--max_val_tokens", type=int, default=2_000_000)
-    parser.add_argument("--max_train_tokens", type=int, default=60_000_000)
+    parser.add_argument("--max_train_tokens", type=int, default=250_000_000)
     args = parser.parse_args()
 
     tok_path = "artifacts/tokenizer.json"

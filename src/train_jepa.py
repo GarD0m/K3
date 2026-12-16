@@ -150,7 +150,7 @@ def fit_linear_adapter_readout(
     device,
     backend: str,
     amp_dtype: torch.dtype,
-    steps: int = 200,
+    steps: int = 1000,
     micro_batch: int | None = None,
     grad_accum: int | None = None,
 ):
@@ -238,8 +238,6 @@ def run_jepa(
     device,
     backend: str,
     amp_dtype: torch.dtype,
-    save_every: int = 100,
-    ckpt_dir: str = "artifacts/checkpoints/jepa",
 ):
     print(f"\n=== Running Pure JEPA Predictor: {stat_name} (alpha={alpha}) ===")
     empty_cache(backend)
@@ -266,7 +264,7 @@ def run_jepa(
 
     history = []
     t0 = time.time()
-    warmup_steps = min(50, max(1, steps // 10))
+    warmup_steps = min(200, max(1, steps // 20))
 
     pbar = tqdm(range(steps), desc=f"jepa:{stat_name}", dynamic_ncols=True)
     for step in pbar:
@@ -317,24 +315,6 @@ def run_jepa(
             )
             history.append({"step": step + 1, "train_loss": accum_loss, "elapsed_s": elapsed, **metrics})
 
-        if save_every > 0 and (step + 1) % save_every == 0:
-            run_ckpt_dir = os.path.join(ckpt_dir, stat_name)
-            os.makedirs(run_ckpt_dir, exist_ok=True)
-            ckpt_path = os.path.join(run_ckpt_dir, f"step_{step+1:04d}.pt")
-            trainable_state = {k: v.detach().cpu() for k, v in model.named_parameters() if v.requires_grad}
-            torch.save(
-                {
-                    "step": step + 1,
-                    "stat_name": stat_name,
-                    "alpha": alpha,
-                    "train_loss": accum_loss,
-                    "history": history,
-                    "model_state": trainable_state,
-                },
-                ckpt_path,
-            )
-            tqdm.write(f"  [ckpt] saved {ckpt_path}")
-
     adapter_ppl = fit_linear_adapter_readout(
         model, W_head, unigram_logp, train_data, val_data, seq_len, device, backend, amp_dtype
     )
@@ -367,19 +347,17 @@ def main():
     parser.add_argument("--train_bin", type=str, default="artifacts/data/train.bin")
     parser.add_argument("--val_bin", type=str, default="artifacts/data/val.bin")
     parser.add_argument("--out_json", type=str, default="artifacts/results/jepa_results.json")
-    parser.add_argument("--steps", type=int, default=1000)
-    parser.add_argument("--eval_every", type=int, default=200)
+    parser.add_argument("--steps", type=int, default=10000)
+    parser.add_argument("--eval_every", type=int, default=1000)
     parser.add_argument("--micro_batch", type=int, default=None)
     parser.add_argument("--seq_len", type=int, default=1024)
     parser.add_argument("--grad_accum", type=int, default=None)
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--save_every", type=int, default=100)
-    parser.add_argument("--ckpt_dir", type=str, default="artifacts/checkpoints/jepa")
     args = parser.parse_args()
 
     device, backend, amp_dtype = get_device_info()
     if args.micro_batch is None:
-        args.micro_batch = 8 if backend == "xla" else 2
+        args.micro_batch = 16 if backend == "xla" else 2
     if args.grad_accum is None:
         args.grad_accum = 1 if backend == "xla" else 4
     print(
@@ -396,7 +374,7 @@ def main():
         results[name] = run_jepa(
             name, 0.5, train_data, val_data, args.steps, args.eval_every,
             args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-            device, backend, amp_dtype, save_every=args.save_every, ckpt_dir=args.ckpt_dir,
+            device, backend, amp_dtype,
         )
 
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)

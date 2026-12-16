@@ -81,8 +81,6 @@ def run_experiment(
     device,
     backend: str,
     amp_dtype: torch.dtype,
-    save_every: int = 100,
-    ckpt_dir: str = "artifacts/checkpoints/llm",
 ):
     print(f"\n=== Running LLM: {run_name} ===")
     empty_cache(backend)
@@ -129,7 +127,7 @@ def run_experiment(
 
     history = []
     t0 = time.time()
-    warmup_steps = min(50, max(1, steps // 10))
+    warmup_steps = min(200, max(1, steps // 20))
 
     pbar = tqdm(range(steps), desc=run_name, dynamic_ncols=True)
     for step in pbar:
@@ -185,28 +183,6 @@ def run_experiment(
                 }
             )
 
-        if save_every > 0 and (step + 1) % save_every == 0:
-            run_ckpt_dir = os.path.join(ckpt_dir, run_name)
-            os.makedirs(run_ckpt_dir, exist_ok=True)
-            ckpt_path = os.path.join(run_ckpt_dir, f"step_{step+1:04d}.pt")
-            trainable_state = {k: v.detach().cpu() for k, v in model.named_parameters() if v.requires_grad}
-            torch.save(
-                {
-                    "step": step + 1,
-                    "run_name": run_name,
-                    "stat_name": stat_name,
-                    "alpha": alpha,
-                    "freeze_emb": freeze_emb,
-                    "freeze_head": freeze_head,
-                    "tied": tied,
-                    "train_loss": accum_loss,
-                    "history": history,
-                    "model_state": trainable_state,
-                },
-                ckpt_path,
-            )
-            tqdm.write(f"  [ckpt] saved {ckpt_path}")
-
     peak_vram = get_peak_mem_gb(backend, device)
     total_time = time.time() - t0
     final_ppl = history[-1]["val_ppl"]
@@ -235,20 +211,18 @@ def main():
     parser.add_argument("--train_bin", type=str, default="artifacts/data/train.bin")
     parser.add_argument("--val_bin", type=str, default="artifacts/data/val.bin")
     parser.add_argument("--out_json", type=str, default="artifacts/results/llm_results.json")
-    parser.add_argument("--steps", type=int, default=1000)
-    parser.add_argument("--eval_every", type=int, default=200)
+    parser.add_argument("--steps", type=int, default=10000)
+    parser.add_argument("--eval_every", type=int, default=1000)
     parser.add_argument("--micro_batch", type=int, default=None)
     parser.add_argument("--seq_len", type=int, default=1024)
     parser.add_argument("--grad_accum", type=int, default=None)
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--save_every", type=int, default=100)
-    parser.add_argument("--ckpt_dir", type=str, default="artifacts/checkpoints/llm")
     parser.add_argument("--smoke_test", action="store_true")
     args = parser.parse_args()
 
     device, backend, amp_dtype = get_device_info()
     if args.micro_batch is None:
-        args.micro_batch = 8 if backend == "xla" else 2
+        args.micro_batch = 16 if backend == "xla" else 2
     if args.grad_accum is None:
         args.grad_accum = 1 if backend == "xla" else 4
     print(
@@ -270,7 +244,7 @@ def main():
                 name, stat, 0.5, fe, fh, tied, train_data, val_data,
                 steps=20, eval_every=20, micro_batch=args.micro_batch,
                 seq_len=args.seq_len, grad_accum=args.grad_accum, lr=args.lr,
-                device=device, backend=backend, amp_dtype=amp_dtype, save_every=0,
+                device=device, backend=backend, amp_dtype=amp_dtype,
             )
             assert res["peak_vram_gb"] < mem_limit, f"Mem too high: {res['peak_vram_gb']}"
         print("\nSmoke test PASSED!")
@@ -291,7 +265,7 @@ def main():
         results[rname] = run_experiment(
             rname, sname, alpha, fe, fh, tied, train_data, val_data,
             args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-            device, backend, amp_dtype, save_every=args.save_every, ckpt_dir=args.ckpt_dir,
+            device, backend, amp_dtype,
         )
 
     # Pick best statistical method by final_val_ppl
@@ -309,7 +283,7 @@ def main():
         results[rname] = run_experiment(
             rname, sname, alpha, fe, fh, tied, train_data, val_data,
             args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-            device, backend, amp_dtype, save_every=args.save_every, ckpt_dir=args.ckpt_dir,
+            device, backend, amp_dtype,
         )
 
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
