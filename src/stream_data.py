@@ -4,6 +4,7 @@ import queue
 import random
 import threading
 import time
+import urllib.request
 import numpy as np
 import torch
 from tokenizers import Tokenizer
@@ -18,11 +19,10 @@ def get_multi_style_shards(cache_path: str = "artifacts/shards.json"):
         with open(cache_path, "r", encoding="utf-8") as f:
             shards = json.load(f)
     else:
-        from huggingface_hub import HfApi
-
-        api = HfApi()
-        entries = api.list_repo_tree(REPO_ID, path_in_repo=SUBSET_PATH, repo_type="dataset")
-        shards = sorted([e.path for e in entries if getattr(e, "path", "").endswith(".parquet")])
+        api_url = f"https://huggingface.co/api/datasets/{REPO_ID}/tree/main/{SUBSET_PATH}"
+        with urllib.request.urlopen(api_url, timeout=30) as resp:
+            entries = json.loads(resp.read().decode("utf-8"))
+        shards = sorted([e["path"] for e in entries if e.get("path", "").endswith(".parquet")])
         os.makedirs(os.path.dirname(cache_path), exist_ok=True)
         with open(cache_path, "w", encoding="utf-8") as f:
             json.dump(shards, f, indent=2)
