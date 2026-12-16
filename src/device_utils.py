@@ -12,8 +12,8 @@ def get_device_info():
             dev = torch_xla.device()
         except Exception:
             dev = xm.xla_device()
-        # Verify it is actually an XLA/TPU device
-        if "xla" in str(dev).lower():
+        # Newer torch_xla uses PrivateUse1 backend named 'tpu' (device(type='tpu')), older uses 'xla'
+        if any(k in str(dev).lower() for k in ("xla", "tpu")):
             return dev, "xla", torch.bfloat16
     except Exception:
         pass
