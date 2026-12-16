@@ -180,13 +180,13 @@ class LLMModel(nn.Module):
     def forward(self, idx: torch.Tensor, targets: torch.Tensor | None = None):
         x = self.emb(idx)
         h = self.backbone(x)
+        if self.logit_scale is not None:
+            h = h * self.logit_scale.to(h.dtype)
         if self.tied:
             logits = F.linear(h.to(self.emb.weight.dtype), self.emb.weight)
         else:
             logits = F.linear(h.to(self.head.weight.dtype), self.head.weight)
 
-        if self.logit_scale is not None:
-            logits = logits * self.logit_scale.to(logits.dtype)
         if self.unigram_logp is not None:
             logits = logits + self.unigram_logp.to(logits.dtype)
 
