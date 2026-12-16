@@ -234,7 +234,7 @@ def main():
     parser.add_argument("--out_json", type=str, default="artifacts/results/llm_results.json")
     parser.add_argument("--ckpt_dir", type=str, default="artifacts/checkpoints/llm")
     parser.add_argument("--steps", type=int, default=10000)
-    parser.add_argument("--eval_every", type=int, default=1000)
+    parser.add_argument("--eval_every", type=int, default=100)
     parser.add_argument("--micro_batch", type=int, default=None)
     parser.add_argument("--seq_len", type=int, default=1024)
     parser.add_argument("--grad_accum", type=int, default=None)
