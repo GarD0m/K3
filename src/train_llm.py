@@ -12,6 +12,23 @@ from stats_utils import load_stat_matrices
 from stream_data import StreamingTokenBatcher, get_multi_style_shards
 
 
+class LocalMemmapBatcher:
+    def __init__(self, bin_path: str, batch_size: int, seq_len: int, seed: int = 42):
+        self.data = np.memmap(bin_path, dtype=np.uint16, mode="r")
+        self.batch_size = batch_size
+        self.seq_len = seq_len
+        self.rng = np.random.default_rng(seed)
+
+    def next_batch(self, device):
+        ix = self.rng.integers(0, len(self.data) - self.seq_len - 1, size=self.batch_size)
+        x = np.stack([self.data[i : i + self.seq_len] for i in ix]).astype(np.int64)
+        y = np.stack([self.data[i + 1 : i + 1 + self.seq_len] for i in ix]).astype(np.int64)
+        return torch.from_numpy(x).to(device), torch.from_numpy(y).to(device)
+
+    def close(self):
+        return
+
+
 @torch.no_grad()
 def evaluate_llm(
     model: LLMModel,
@@ -77,6 +94,7 @@ def run_experiment(
     amp_dtype: torch.dtype,
     save_final: bool = True,
     ckpt_dir: str = "artifacts/checkpoints/llm",
+    local_bin: str | None = None,
 ):
     print(f"\n=== Running LLM: {run_name} ===")
     empty_cache(backend)
@@ -123,7 +141,10 @@ def run_experiment(
     history = []
     t0 = time.time()
     warmup_steps = min(1000, max(1, steps // 50))
-    batcher = StreamingTokenBatcher(train_shards, tokenizer_path, micro_batch, seq_len, seed=42)
+    if local_bin is not None:
+        batcher = LocalMemmapBatcher(local_bin, micro_batch, seq_len, seed=42)
+    else:
+        batcher = StreamingTokenBatcher(train_shards, tokenizer_path, micro_batch, seq_len, seed=42)
 
     pbar = tqdm(range(steps), desc=run_name, dynamic_ncols=True)
     try:
@@ -257,12 +278,13 @@ def main():
         ],
     )
     parser.add_argument("--stat_name", type=str, default="spmi_svd")
+    parser.add_argument("--local_bin", type=str, default=None)
     parser.add_argument("--smoke_test", action="store_true")
     args = parser.parse_args()
 
     device, backend, amp_dtype = get_device_info()
     if args.micro_batch is None:
-        args.micro_batch = 64 if backend == "tpu" else 2
+        args.micro_batch = 64 if backend == "tpu" else 8
     if args.grad_accum is None:
         args.grad_accum = 1 if backend == "tpu" else 4
     print(
@@ -270,7 +292,7 @@ def main():
         f"micro_batch={args.micro_batch}, grad_accum={args.grad_accum}, seq_len={args.seq_len}, steps={args.steps}"
     )
 
-    _, train_shards = get_multi_style_shards()
+    train_shards = [] if args.local_bin else get_multi_style_shards()[1]
     val_data = np.memmap(args.val_bin, dtype=np.uint16, mode="r")
 
     if args.smoke_test:
@@ -285,6 +307,7 @@ def main():
                 steps=20, eval_every=20, micro_batch=args.micro_batch,
                 seq_len=args.seq_len, grad_accum=args.grad_accum, lr=args.lr,
                 device=device, backend=backend, amp_dtype=amp_dtype, save_final=False,
+                local_bin=args.local_bin,
             )
             assert res["peak_vram_gb"] < mem_limit, f"Mem too high: {res['peak_vram_gb']}"
         print("\nSmoke test PASSED!")
@@ -313,7 +336,7 @@ def main():
             results[rname] = run_experiment(
                 rname, sname, alpha, fe, fh, tied, train_shards, args.tokenizer, val_data,
                 args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-                device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir,
+                device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir, local_bin=args.local_bin,
             )
             with open(args.out_json, "w") as f:
                 json.dump(results, f, indent=2)
@@ -337,7 +360,7 @@ def main():
             results[rname] = run_experiment(
                 rname, sname, alpha, fe, fh, tied, train_shards, args.tokenizer, val_data,
                 args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-                device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir,
+                device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir, local_bin=args.local_bin,
             )
             with open(args.out_json, "w") as f:
                 json.dump(results, f, indent=2)
@@ -357,7 +380,7 @@ def main():
         results[rname] = run_experiment(
             rname, sname, alpha, fe, fh, tied, train_shards, args.tokenizer, val_data,
             args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-            device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir,
+            device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir, local_bin=args.local_bin,
         )
         with open(args.out_json, "w") as f:
             json.dump(results, f, indent=2)

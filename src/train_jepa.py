@@ -14,6 +14,23 @@ from stats_utils import load_stat_matrices
 from stream_data import StreamingTokenBatcher, get_multi_style_shards
 
 
+class LocalMemmapBatcher:
+    def __init__(self, bin_path: str, batch_size: int, seq_len: int, seed: int = 42):
+        self.data = np.memmap(bin_path, dtype=np.uint16, mode="r")
+        self.batch_size = batch_size
+        self.seq_len = seq_len
+        self.rng = np.random.default_rng(seed)
+
+    def next_batch(self, device):
+        ix = self.rng.integers(0, len(self.data) - self.seq_len - 1, size=self.batch_size)
+        x = np.stack([self.data[i : i + self.seq_len] for i in ix]).astype(np.int64)
+        y = np.stack([self.data[i + 1 : i + 1 + self.seq_len] for i in ix]).astype(np.int64)
+        return torch.from_numpy(x).to(device), torch.from_numpy(y).to(device)
+
+    def close(self):
+        return
+
+
 def lr_schedule(step: int, total_steps: int, warmup_steps: int, max_lr: float, min_lr: float):
     if step < warmup_steps:
         return max_lr * (step + 1) / warmup_steps
@@ -147,6 +164,7 @@ def fit_linear_adapter_readout(
     steps: int = 1000,
     micro_batch: int | None = None,
     grad_accum: int | None = None,
+    local_bin: str | None = None,
 ):
     """Freeze JEPA Predictor AND W_head; fit ONLY a linear adapter (2048->2048) + scalar scale."""
     model.eval()
@@ -169,7 +187,10 @@ def fit_linear_adapter_readout(
     opt = torch.optim.AdamW(
         [adapter.weight, logit_scale], lr=1e-3, eps=1e-6, weight_decay=1e-4, fused=(backend == "cuda")
     )
-    batcher = StreamingTokenBatcher(train_shards, tokenizer_path, micro_batch, seq_len, seed=123, queue_size=16)
+    if local_bin is not None:
+        batcher = LocalMemmapBatcher(local_bin, micro_batch, seq_len, seed=123)
+    else:
+        batcher = StreamingTokenBatcher(train_shards, tokenizer_path, micro_batch, seq_len, seed=123, queue_size=16)
 
     try:
         for _ in tqdm(range(steps), desc="linear_adapter", leave=False, dynamic_ncols=True):
@@ -238,6 +259,7 @@ def run_jepa(
     amp_dtype: torch.dtype,
     save_final: bool = True,
     ckpt_dir: str = "artifacts/checkpoints/jepa",
+    local_bin: str | None = None,
 ):
     print(f"\n=== Running Pure JEPA Predictor: {stat_name} (alpha={alpha}) ===")
     empty_cache(backend)
@@ -264,7 +286,10 @@ def run_jepa(
     history = []
     t0 = time.time()
     warmup_steps = min(1000, max(1, steps // 50))
-    batcher = StreamingTokenBatcher(train_shards, tokenizer_path, micro_batch, seq_len, seed=42)
+    if local_bin is not None:
+        batcher = LocalMemmapBatcher(local_bin, micro_batch, seq_len, seed=42)
+    else:
+        batcher = StreamingTokenBatcher(train_shards, tokenizer_path, micro_batch, seq_len, seed=42)
 
     pbar = tqdm(range(steps), desc=f"jepa:{stat_name}", dynamic_ncols=True)
     try:
@@ -319,7 +344,8 @@ def run_jepa(
         batcher.close()
 
     adapter_ppl = fit_linear_adapter_readout(
-        model, W_head, unigram_logp, train_shards, tokenizer_path, val_data, seq_len, device, backend, amp_dtype
+        model, W_head, unigram_logp, train_shards, tokenizer_path, val_data, seq_len, device, backend, amp_dtype,
+        local_bin=local_bin,
     )
     peak_vram = get_peak_mem_gb(backend, device)
     total_time = time.time() - t0
@@ -381,11 +407,12 @@ def main():
         default="all",
         choices=["all", "random_ortho", "spmi_svd", "multi_horizon_svd", "hellinger_svd", "cca_svd"],
     )
+    parser.add_argument("--local_bin", type=str, default=None)
     args = parser.parse_args()
 
     device, backend, amp_dtype = get_device_info()
     if args.micro_batch is None:
-        args.micro_batch = 64 if backend == "tpu" else 2
+        args.micro_batch = 64 if backend == "tpu" else 8
     if args.grad_accum is None:
         args.grad_accum = 1 if backend == "tpu" else 4
     print(
@@ -393,7 +420,7 @@ def main():
         f"micro_batch={args.micro_batch}, grad_accum={args.grad_accum}, seq_len={args.seq_len}, steps={args.steps}"
     )
 
-    _, train_shards = get_multi_style_shards()
+    train_shards = [] if args.local_bin else get_multi_style_shards()[1]
     val_data = np.memmap(args.val_bin, dtype=np.uint16, mode="r")
 
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
@@ -409,7 +436,7 @@ def main():
         results[name] = run_jepa(
             name, 0.5, train_shards, args.tokenizer, val_data, args.steps, args.eval_every,
             args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-            device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir,
+            device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir, local_bin=args.local_bin,
         )
         with open(args.out_json, "w") as f:
             json.dump(results, f, indent=2)
