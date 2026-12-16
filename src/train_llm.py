@@ -23,7 +23,7 @@ def evaluate_llm(
     num_tokens: int = 200_000,
 ):
     model.eval()
-    eval_bs = 8 if backend in ("xla", "tpu") else 2
+    eval_bs = 8 if backend == "tpu" else 2
     n_seqs = max(eval_bs, (num_tokens // seq_len // eval_bs) * eval_bs)
     stride = (len(val_data) - seq_len - 1) // n_seqs
     total_loss = 0.0
@@ -244,9 +244,9 @@ def main():
 
     device, backend, amp_dtype = get_device_info()
     if args.micro_batch is None:
-        args.micro_batch = 16 if backend in ("xla", "tpu") else 2
+        args.micro_batch = 16 if backend == "tpu" else 2
     if args.grad_accum is None:
-        args.grad_accum = 1 if backend in ("xla", "tpu") else 4
+        args.grad_accum = 1 if backend == "tpu" else 4
     print(
         f"Device={device}, backend={backend}, dtype={amp_dtype}, "
         f"micro_batch={args.micro_batch}, grad_accum={args.grad_accum}, seq_len={args.seq_len}, steps={args.steps}"
@@ -256,7 +256,7 @@ def main():
     val_data = np.memmap(args.val_bin, dtype=np.uint16, mode="r")
 
     if args.smoke_test:
-        mem_limit = 15.0 if backend in ("xla", "tpu") else 3.8
+        mem_limit = 15.0 if backend == "tpu" else 3.8
         for name, stat, fe, fh, tied in [
             ("smoke_e2e_tied", None, False, False, True),
             ("smoke_e2e_untied", None, False, False, False),

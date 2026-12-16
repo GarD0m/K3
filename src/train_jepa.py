@@ -35,7 +35,7 @@ def evaluate_jepa(
     eos_id: int = 0,
 ):
     model.eval()
-    eval_bs = 8 if backend in ("xla", "tpu") else 2
+    eval_bs = 8 if backend == "tpu" else 2
     n_seqs = max(eval_bs, (num_tokens // seq_len // eval_bs) * eval_bs)
     stride = (len(val_data) - seq_len - 1) // n_seqs
 
@@ -155,9 +155,9 @@ def fit_linear_adapter_readout(
         p.requires_grad_(False)
 
     if micro_batch is None:
-        micro_batch = 4 if backend in ("xla", "tpu") else 2
+        micro_batch = 4 if backend == "tpu" else 2
     if grad_accum is None:
-        grad_accum = 1 if backend in ("xla", "tpu") else 2
+        grad_accum = 1 if backend == "tpu" else 2
 
     d = W_head.shape[1]
     adapter = nn.Linear(d, d, bias=False).to(device=device, dtype=amp_dtype)
@@ -194,7 +194,7 @@ def fit_linear_adapter_readout(
         batcher.close()
 
     # Evaluate on 100k val tokens with static batch size
-    eval_bs = 4 if backend in ("xla", "tpu") else 2
+    eval_bs = 4 if backend == "tpu" else 2
     n_seqs = max(eval_bs, (100_000 // seq_len // eval_bs) * eval_bs)
     stride = (len(val_data) - seq_len - 1) // n_seqs
     ce_sum = 0.0
@@ -380,9 +380,9 @@ def main():
 
     device, backend, amp_dtype = get_device_info()
     if args.micro_batch is None:
-        args.micro_batch = 16 if backend in ("xla", "tpu") else 2
+        args.micro_batch = 16 if backend == "tpu" else 2
     if args.grad_accum is None:
-        args.grad_accum = 1 if backend in ("xla", "tpu") else 4
+        args.grad_accum = 1 if backend == "tpu" else 4
     print(
         f"Device={device}, backend={backend}, dtype={amp_dtype}, "
         f"micro_batch={args.micro_batch}, grad_accum={args.grad_accum}, seq_len={args.seq_len}, steps={args.steps}"
