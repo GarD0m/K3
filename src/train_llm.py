@@ -239,6 +239,25 @@ def main():
     parser.add_argument("--seq_len", type=int, default=1024)
     parser.add_argument("--grad_accum", type=int, default=None)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="all",
+        choices=[
+            "all",
+            "e2e_tied",
+            "e2e_untied",
+            "random_ortho_both_frozen",
+            "spmi_svd_both_frozen",
+            "multi_horizon_svd_both_frozen",
+            "hellinger_svd_both_frozen",
+            "cca_svd_both_frozen",
+            "ablation_enc_only",
+            "ablation_head_only",
+            "ablation_alpha0",
+        ],
+    )
+    parser.add_argument("--stat_name", type=str, default="spmi_svd")
     parser.add_argument("--smoke_test", action="store_true")
     args = parser.parse_args()
 
@@ -273,7 +292,12 @@ def main():
         return
 
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
-    results = {}
+    if os.path.exists(args.out_json):
+        with open(args.out_json, "r") as f:
+            results = json.load(f)
+    else:
+        results = {}
+
     core_configs = [
         ("e2e_tied", None, 0.5, False, False, True),
         ("e2e_untied", None, 0.5, False, False, False),
@@ -283,28 +307,54 @@ def main():
         ("hellinger_svd_both_frozen", "hellinger_svd", 0.5, True, True, False),
         ("cca_svd_both_frozen", "cca_svd", 0.5, True, True, False),
     ]
+    core_map = {c[0]: c for c in core_configs}
 
-    for rname, sname, alpha, fe, fh, tied in core_configs:
-        results[rname] = run_experiment(
-            rname, sname, alpha, fe, fh, tied, train_shards, args.tokenizer, val_data,
-            args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-            device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir,
-        )
-        with open(args.out_json, "w") as f:
-            json.dump(results, f, indent=2)
+    if args.mode == "all":
+        for rname, sname, alpha, fe, fh, tied in core_configs:
+            results[rname] = run_experiment(
+                rname, sname, alpha, fe, fh, tied, train_shards, args.tokenizer, val_data,
+                args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
+                device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir,
+            )
+            with open(args.out_json, "w") as f:
+                json.dump(results, f, indent=2)
 
-    # Pick best statistical method by final_val_ppl
-    stat_runs = ["spmi_svd_both_frozen", "multi_horizon_svd_both_frozen", "hellinger_svd_both_frozen", "cca_svd_both_frozen"]
-    best_run = min(stat_runs, key=lambda k: results[k]["final_val_ppl"])
-    best_stat = results[best_run]["stat_name"]
-    print(f"\n>>> Best statistical method: {best_stat} (val_ppl={results[best_run]['final_val_ppl']:.2f}). Running ablations...")
+        stat_runs = [
+            "spmi_svd_both_frozen",
+            "multi_horizon_svd_both_frozen",
+            "hellinger_svd_both_frozen",
+            "cca_svd_both_frozen",
+        ]
+        best_run = min(stat_runs, key=lambda k: results[k]["final_val_ppl"])
+        best_stat = results[best_run]["stat_name"]
+        print(f"\n>>> Best statistical method: {best_stat} (val_ppl={results[best_run]['final_val_ppl']:.2f}). Running ablations...")
 
-    ablation_configs = [
-        (f"{best_stat}_enc_only_frozen", best_stat, 0.5, True, False, False),
-        (f"{best_stat}_head_only_frozen", best_stat, 0.5, False, True, False),
-        (f"{best_stat}_both_frozen_alpha0", best_stat, 0.0, True, True, False),
-    ]
-    for rname, sname, alpha, fe, fh, tied in ablation_configs:
+        ablation_configs = [
+            (f"{best_stat}_enc_only_frozen", best_stat, 0.5, True, False, False),
+            (f"{best_stat}_head_only_frozen", best_stat, 0.5, False, True, False),
+            (f"{best_stat}_both_frozen_alpha0", best_stat, 0.0, True, True, False),
+        ]
+        for rname, sname, alpha, fe, fh, tied in ablation_configs:
+            results[rname] = run_experiment(
+                rname, sname, alpha, fe, fh, tied, train_shards, args.tokenizer, val_data,
+                args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
+                device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir,
+            )
+            with open(args.out_json, "w") as f:
+                json.dump(results, f, indent=2)
+    else:
+        if args.mode in core_map:
+            cfg = core_map[args.mode]
+        elif args.mode == "ablation_enc_only":
+            cfg = (f"{args.stat_name}_enc_only_frozen", args.stat_name, 0.5, True, False, False)
+        elif args.mode == "ablation_head_only":
+            cfg = (f"{args.stat_name}_head_only_frozen", args.stat_name, 0.5, False, True, False)
+        elif args.mode == "ablation_alpha0":
+            cfg = (f"{args.stat_name}_both_frozen_alpha0", args.stat_name, 0.0, True, True, False)
+        else:
+            raise ValueError(f"Unknown mode: {args.mode}")
+
+        rname, sname, alpha, fe, fh, tied = cfg
         results[rname] = run_experiment(
             rname, sname, alpha, fe, fh, tied, train_shards, args.tokenizer, val_data,
             args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,

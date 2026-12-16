@@ -376,6 +376,12 @@ def main():
     parser.add_argument("--seq_len", type=int, default=1024)
     parser.add_argument("--grad_accum", type=int, default=None)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="all",
+        choices=["all", "random_ortho", "spmi_svd", "multi_horizon_svd", "hellinger_svd", "cca_svd"],
+    )
     args = parser.parse_args()
 
     device, backend, amp_dtype = get_device_info()
@@ -392,8 +398,14 @@ def main():
     val_data = np.memmap(args.val_bin, dtype=np.uint16, mode="r")
 
     os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
-    methods = ["random_ortho", "spmi_svd", "multi_horizon_svd", "hellinger_svd", "cca_svd"]
-    results = {}
+    if os.path.exists(args.out_json):
+        with open(args.out_json, "r") as f:
+            results = json.load(f)
+    else:
+        results = {}
+
+    all_methods = ["random_ortho", "spmi_svd", "multi_horizon_svd", "hellinger_svd", "cca_svd"]
+    methods = all_methods if args.mode == "all" else [args.mode]
     for name in methods:
         results[name] = run_jepa(
             name, 0.5, train_shards, args.tokenizer, val_data, args.steps, args.eval_every,
