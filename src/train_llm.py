@@ -263,7 +263,7 @@ def main():
 
     device, backend, amp_dtype = get_device_info()
     if args.micro_batch is None:
-        args.micro_batch = 32 if backend == "tpu" else 2
+        args.micro_batch = 64 if backend == "tpu" else 2
     if args.grad_accum is None:
         args.grad_accum = 1 if backend == "tpu" else 4
     print(
