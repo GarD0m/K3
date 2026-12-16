@@ -155,7 +155,7 @@ def fit_linear_adapter_readout(
         p.requires_grad_(False)
 
     if micro_batch is None:
-        micro_batch = 4 if backend == "tpu" else 2
+        micro_batch = 8 if backend == "tpu" else 2
     if grad_accum is None:
         grad_accum = 1 if backend == "tpu" else 2
 
@@ -370,7 +370,7 @@ def main():
     parser.add_argument("--val_bin", type=str, default="artifacts/data/val.bin")
     parser.add_argument("--out_json", type=str, default="artifacts/results/jepa_results.json")
     parser.add_argument("--ckpt_dir", type=str, default="artifacts/checkpoints/jepa")
-    parser.add_argument("--steps", type=int, default=100000)
+    parser.add_argument("--steps", type=int, default=10000)
     parser.add_argument("--eval_every", type=int, default=1000)
     parser.add_argument("--micro_batch", type=int, default=None)
     parser.add_argument("--seq_len", type=int, default=1024)
@@ -380,7 +380,7 @@ def main():
 
     device, backend, amp_dtype = get_device_info()
     if args.micro_batch is None:
-        args.micro_batch = 16 if backend == "tpu" else 2
+        args.micro_batch = 32 if backend == "tpu" else 2
     if args.grad_accum is None:
         args.grad_accum = 1 if backend == "tpu" else 4
     print(
