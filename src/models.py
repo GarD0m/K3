@@ -89,7 +89,7 @@ class TransformerBlock(nn.Module):
 class CausalTransformerBackbone(nn.Module):
     def __init__(
         self,
-        d_io: int = 2048,
+        d_io: int = 1024,
         d_inner: int = 512,
         n_layers: int = 6,
         n_heads: int = 8,
@@ -123,8 +123,8 @@ class CausalTransformerBackbone(nn.Module):
 class LLMModel(nn.Module):
     def __init__(
         self,
-        vocab_size: int = 32768,
-        d_io: int = 2048,
+        vocab_size: int = 8192,
+        d_io: int = 1024,
         d_inner: int = 512,
         n_layers: int = 6,
         n_heads: int = 8,

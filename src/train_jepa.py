@@ -386,9 +386,9 @@ def main():
 
     device, backend, amp_dtype = get_device_info()
     if args.micro_batch is None:
-        args.micro_batch = 16 if backend == "tpu" else 2
+        args.micro_batch = 32 if backend == "tpu" else 2
     if args.grad_accum is None:
-        args.grad_accum = 2 if backend == "tpu" else 4
+        args.grad_accum = 1 if backend == "tpu" else 4
     print(
         f"Device={device}, backend={backend}, dtype={amp_dtype}, "
         f"micro_batch={args.micro_batch}, grad_accum={args.grad_accum}, seq_len={args.seq_len}, steps={args.steps}"

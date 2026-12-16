@@ -131,8 +131,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--train_bin", type=str, default="artifacts/data/stats_train.bin")
     parser.add_argument("--out_dir", type=str, default="artifacts/stats")
-    parser.add_argument("--vocab_size", type=int, default=32768)
-    parser.add_argument("--dim", type=int, default=2048)
+    parser.add_argument("--vocab_size", type=int, default=8192)
+    parser.add_argument("--dim", type=int, default=1024)
     args = parser.parse_args()
 
     train_bin = args.train_bin if os.path.exists(args.train_bin) else "artifacts/data/train.bin"
