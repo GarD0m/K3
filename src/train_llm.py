@@ -9,13 +9,7 @@ from tqdm import tqdm
 from device_utils import autocast_ctx, empty_cache, get_device_info, get_peak_mem_gb, mark_step, reset_peak_mem
 from models import LLMModel
 from stats_utils import load_stat_matrices
-
-
-def get_batch(data: np.ndarray, batch_size: int, seq_len: int, device, rng: np.random.Generator):
-    ix = rng.integers(0, len(data) - seq_len - 1, size=batch_size)
-    x = np.stack([data[i : i + seq_len] for i in ix]).astype(np.int64)
-    y = np.stack([data[i + 1 : i + 1 + seq_len] for i in ix]).astype(np.int64)
-    return torch.from_numpy(x).to(device), torch.from_numpy(y).to(device)
+from stream_data import StreamingTokenBatcher, get_multi_style_shards
 
 
 @torch.no_grad()
@@ -70,7 +64,8 @@ def run_experiment(
     freeze_emb: bool,
     freeze_head: bool,
     tied: bool,
-    train_data: np.ndarray,
+    train_shards: list[str],
+    tokenizer_path: str,
     val_data: np.ndarray,
     steps: int,
     eval_every: int,
@@ -81,12 +76,13 @@ def run_experiment(
     device,
     backend: str,
     amp_dtype: torch.dtype,
+    save_final: bool = True,
+    ckpt_dir: str = "artifacts/checkpoints/llm",
 ):
     print(f"\n=== Running LLM: {run_name} ===")
     empty_cache(backend)
     reset_peak_mem(backend)
     torch.manual_seed(42)
-    rng = np.random.default_rng(42)
 
     init_E = None
     init_W = None
@@ -127,65 +123,90 @@ def run_experiment(
 
     history = []
     t0 = time.time()
-    warmup_steps = min(200, max(1, steps // 20))
+    warmup_steps = min(1000, max(1, steps // 50))
+    batcher = StreamingTokenBatcher(train_shards, tokenizer_path, micro_batch, seq_len, seed=42)
 
     pbar = tqdm(range(steps), desc=run_name, dynamic_ncols=True)
-    for step in pbar:
-        cur_lr = lr_schedule(step, steps, warmup_steps, lr, lr * 0.2)
-        for pg in optimizer.param_groups:
-            pg["lr"] = cur_lr
+    try:
+        for step in pbar:
+            cur_lr = lr_schedule(step, steps, warmup_steps, lr, lr * 0.2)
+            for pg in optimizer.param_groups:
+                pg["lr"] = cur_lr
 
-        optimizer.zero_grad(set_to_none=True)
-        accum_loss_t = torch.zeros((), device=device, dtype=torch.float32)
-        for micro_i in range(grad_accum):
-            x, y = get_batch(train_data, micro_batch, seq_len, device, rng)
-            with autocast_ctx(backend, amp_dtype):
-                _, loss = model(x, y)
-                loss_scaled = loss / grad_accum
+            optimizer.zero_grad(set_to_none=True)
+            accum_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+            for micro_i in range(grad_accum):
+                x, y = batcher.next_batch(device)
+                with autocast_ctx(backend, amp_dtype):
+                    _, loss = model(x, y)
+                    loss_scaled = loss / grad_accum
+                if use_scaler:
+                    scaler.scale(loss_scaled).backward()
+                else:
+                    loss_scaled.backward()
+                accum_loss_t = accum_loss_t + loss.detach().float() / grad_accum
+                if grad_accum > 1 and micro_i < grad_accum - 1:
+                    mark_step(backend)
+
             if use_scaler:
-                scaler.scale(loss_scaled).backward()
+                scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+            if use_scaler:
+                scaler.step(optimizer)
+                scaler.update()
             else:
-                loss_scaled.backward()
-            accum_loss_t = accum_loss_t + loss.detach().float() / grad_accum
-            if grad_accum > 1 and micro_i < grad_accum - 1:
-                mark_step(backend)
+                optimizer.step()
+            mark_step(backend)
 
-        if use_scaler:
-            scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-        if use_scaler:
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            optimizer.step()
-        mark_step(backend)
+            accum_loss = accum_loss_t.item()
+            assert not math.isnan(accum_loss), f"NaN loss at step {step} in {run_name}"
+            pbar.set_postfix(loss=f"{accum_loss:.3f}", lr=f"{cur_lr:.1e}")
 
-        accum_loss = accum_loss_t.item()
-        assert not math.isnan(accum_loss), f"NaN loss at step {step} in {run_name}"
-        pbar.set_postfix(loss=f"{accum_loss:.3f}", lr=f"{cur_lr:.1e}")
-
-        if (step + 1) % eval_every == 0 or (step + 1) == steps:
-            val_loss, val_ppl = evaluate_llm(model, val_data, seq_len, device, backend, amp_dtype)
-            elapsed = time.time() - t0
-            vram_gb = get_peak_mem_gb(backend, device)
-            tqdm.write(
-                f"  step {step+1:4d}/{steps} | train_loss={accum_loss:.4f} | "
-                f"val_loss={val_loss:.4f} | val_ppl={val_ppl:7.2f} | "
-                f"mem={vram_gb:.2f}GB | time={elapsed:.1f}s"
-            )
-            history.append(
-                {
-                    "step": step + 1,
-                    "train_loss": accum_loss,
-                    "val_loss": val_loss,
-                    "val_ppl": val_ppl,
-                    "elapsed_s": elapsed,
-                }
-            )
+            if (step + 1) % eval_every == 0 or (step + 1) == steps:
+                val_loss, val_ppl = evaluate_llm(model, val_data, seq_len, device, backend, amp_dtype)
+                elapsed = time.time() - t0
+                vram_gb = get_peak_mem_gb(backend, device)
+                tqdm.write(
+                    f"  step {step+1:6d}/{steps} | train_loss={accum_loss:.4f} | "
+                    f"val_loss={val_loss:.4f} | val_ppl={val_ppl:7.2f} | "
+                    f"mem={vram_gb:.2f}GB | time={elapsed:.1f}s"
+                )
+                history.append(
+                    {
+                        "step": step + 1,
+                        "train_loss": accum_loss,
+                        "val_loss": val_loss,
+                        "val_ppl": val_ppl,
+                        "elapsed_s": elapsed,
+                    }
+                )
+    finally:
+        batcher.close()
 
     peak_vram = get_peak_mem_gb(backend, device)
     total_time = time.time() - t0
     final_ppl = history[-1]["val_ppl"]
+
+    if save_final:
+        os.makedirs(ckpt_dir, exist_ok=True)
+        ckpt_path = os.path.join(ckpt_dir, f"{run_name}_final.pt")
+        trainable_state = {k: v.detach().cpu() for k, v in model.named_parameters() if v.requires_grad}
+        torch.save(
+            {
+                "step": steps,
+                "run_name": run_name,
+                "stat_name": stat_name,
+                "alpha": alpha,
+                "freeze_emb": freeze_emb,
+                "freeze_head": freeze_head,
+                "tied": tied,
+                "final_val_ppl": final_ppl,
+                "history": history,
+                "model_state": trainable_state,
+            },
+            ckpt_path,
+        )
+        print(f"  [final ckpt] saved {ckpt_path}")
 
     del model, optimizer, scaler
     empty_cache(backend)
@@ -208,10 +229,11 @@ def run_experiment(
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--train_bin", type=str, default="artifacts/data/train.bin")
+    parser.add_argument("--tokenizer", type=str, default="artifacts/tokenizer.json")
     parser.add_argument("--val_bin", type=str, default="artifacts/data/val.bin")
     parser.add_argument("--out_json", type=str, default="artifacts/results/llm_results.json")
-    parser.add_argument("--steps", type=int, default=10000)
+    parser.add_argument("--ckpt_dir", type=str, default="artifacts/checkpoints/llm")
+    parser.add_argument("--steps", type=int, default=100000)
     parser.add_argument("--eval_every", type=int, default=1000)
     parser.add_argument("--micro_batch", type=int, default=None)
     parser.add_argument("--seq_len", type=int, default=1024)
@@ -227,10 +249,10 @@ def main():
         args.grad_accum = 1 if backend == "xla" else 4
     print(
         f"Device={device}, backend={backend}, dtype={amp_dtype}, "
-        f"micro_batch={args.micro_batch}, grad_accum={args.grad_accum}, seq_len={args.seq_len}"
+        f"micro_batch={args.micro_batch}, grad_accum={args.grad_accum}, seq_len={args.seq_len}, steps={args.steps}"
     )
 
-    train_data = np.memmap(args.train_bin, dtype=np.uint16, mode="r")
+    _, train_shards = get_multi_style_shards()
     val_data = np.memmap(args.val_bin, dtype=np.uint16, mode="r")
 
     if args.smoke_test:
@@ -241,15 +263,16 @@ def main():
             ("smoke_spmi_both_frozen", "spmi_svd", True, True, False),
         ]:
             res = run_experiment(
-                name, stat, 0.5, fe, fh, tied, train_data, val_data,
+                name, stat, 0.5, fe, fh, tied, train_shards, args.tokenizer, val_data,
                 steps=20, eval_every=20, micro_batch=args.micro_batch,
                 seq_len=args.seq_len, grad_accum=args.grad_accum, lr=args.lr,
-                device=device, backend=backend, amp_dtype=amp_dtype,
+                device=device, backend=backend, amp_dtype=amp_dtype, save_final=False,
             )
             assert res["peak_vram_gb"] < mem_limit, f"Mem too high: {res['peak_vram_gb']}"
         print("\nSmoke test PASSED!")
         return
 
+    os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
     results = {}
     core_configs = [
         ("e2e_tied", None, 0.5, False, False, True),
@@ -263,10 +286,12 @@ def main():
 
     for rname, sname, alpha, fe, fh, tied in core_configs:
         results[rname] = run_experiment(
-            rname, sname, alpha, fe, fh, tied, train_data, val_data,
+            rname, sname, alpha, fe, fh, tied, train_shards, args.tokenizer, val_data,
             args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-            device, backend, amp_dtype,
+            device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir,
         )
+        with open(args.out_json, "w") as f:
+            json.dump(results, f, indent=2)
 
     # Pick best statistical method by final_val_ppl
     stat_runs = ["spmi_svd_both_frozen", "multi_horizon_svd_both_frozen", "hellinger_svd_both_frozen", "cca_svd_both_frozen"]
@@ -281,14 +306,13 @@ def main():
     ]
     for rname, sname, alpha, fe, fh, tied in ablation_configs:
         results[rname] = run_experiment(
-            rname, sname, alpha, fe, fh, tied, train_data, val_data,
+            rname, sname, alpha, fe, fh, tied, train_shards, args.tokenizer, val_data,
             args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-            device, backend, amp_dtype,
+            device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir,
         )
+        with open(args.out_json, "w") as f:
+            json.dump(results, f, indent=2)
 
-    os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
-    with open(args.out_json, "w") as f:
-        json.dump(results, f, indent=2)
     print(f"\nSaved all LLM results to {args.out_json}")
 
 

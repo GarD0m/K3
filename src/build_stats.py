@@ -129,13 +129,14 @@ def save_stat(out_dir: str, name: str, U: torch.Tensor, S: torch.Tensor, V: torc
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--train_bin", type=str, default="artifacts/data/train.bin")
+    parser.add_argument("--train_bin", type=str, default="artifacts/data/stats_train.bin")
     parser.add_argument("--out_dir", type=str, default="artifacts/stats")
     parser.add_argument("--vocab_size", type=int, default=32768)
     parser.add_argument("--dim", type=int, default=2048)
     args = parser.parse_args()
 
-    tokens = np.memmap(args.train_bin, dtype=np.uint16, mode="r")
+    train_bin = args.train_bin if os.path.exists(args.train_bin) else "artifacts/data/train.bin"
+    tokens = np.memmap(train_bin, dtype=np.uint16, mode="r")
     deltas = [1, 2, 4, 8]
     unigram, mats = build_cooccurrence(tokens, args.vocab_size, deltas=deltas)
 
