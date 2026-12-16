@@ -1,5 +1,7 @@
 *.parquet
-artifacts/
+artifacts/data/train.bin
+artifacts/data/stats_train.bin
+artifacts/checkpoints/
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
