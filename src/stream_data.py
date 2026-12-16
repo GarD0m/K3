@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import queue
@@ -6,6 +7,7 @@ import threading
 import time
 import urllib.request
 import numpy as np
+import pyarrow.parquet as pq
 import torch
 from tokenizers import Tokenizer
 
@@ -35,6 +37,68 @@ def shard_to_hf_url(shard_path: str) -> str:
     return f"https://huggingface.co/datasets/{REPO_ID}/resolve/main/{shard_path}"
 
 
+class HttpRangeFile(io.RawIOBase):
+    """Seekable HTTP Range file-like object using stdlib urllib (avoids truststore/httpx2 bugs)."""
+
+    def __init__(self, url: str, timeout: int = 60):
+        super().__init__()
+        self.timeout = timeout
+        self.pos = 0
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            self.url = resp.geturl()
+            cr = resp.headers.get("Content-Range", "")
+            if "/" in cr:
+                self.size = int(cr.split("/")[-1])
+            else:
+                self.size = int(resp.headers.get("Content-Length", 0))
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self.pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            new_pos = offset
+        elif whence == io.SEEK_CUR:
+            new_pos = self.pos + offset
+        elif whence == io.SEEK_END:
+            new_pos = self.size + offset
+        else:
+            raise ValueError(f"Invalid whence: {whence}")
+        if new_pos < 0:
+            raise ValueError("Negative seek position")
+        self.pos = new_pos
+        return self.pos
+
+    def readinto(self, b) -> int:
+        if self.pos >= self.size:
+            return 0
+        n = min(len(b), self.size - self.pos)
+        if n <= 0:
+            return 0
+        end = self.pos + n - 1
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-{end}"})
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    data = resp.read()
+                got = len(data)
+                b[:got] = data
+                self.pos += got
+                return got
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(1.0 * (attempt + 1))
+        return 0
+
+
 def stream_docs_from_shards(
     shards: list[str],
     start_doc: int = 0,
@@ -42,9 +106,7 @@ def stream_docs_from_shards(
     shuffle_seed: int | None = None,
     infinite: bool = False,
 ):
-    """Stream text documents ('content' column) from HuggingFace parquet shards."""
-    from datasets import load_dataset
-
+    """Stream text documents ('content' column) directly from HuggingFace parquet shards."""
     rng = random.Random(shuffle_seed) if shuffle_seed is not None else None
     yielded = 0
     doc_idx = 0
@@ -58,19 +120,21 @@ def stream_docs_from_shards(
             url = shard_to_hf_url(shard_path)
             for attempt in range(3):
                 try:
-                    ds = load_dataset("parquet", data_files=url, split="train", streaming=True)
-                    for row in ds:
-                        text = row.get("content")
-                        if not text or not isinstance(text, str):
-                            continue
-                        if doc_idx < start_doc:
+                    raw = HttpRangeFile(url)
+                    buf = io.BufferedReader(raw, buffer_size=4 * 1024 * 1024)
+                    pf = pq.ParquetFile(buf)
+                    for batch in pf.iter_batches(batch_size=1024, columns=["content"]):
+                        for text in batch.column("content").to_pylist():
+                            if not text or not isinstance(text, str):
+                                continue
+                            if doc_idx < start_doc:
+                                doc_idx += 1
+                                continue
+                            yield text
+                            yielded += 1
                             doc_idx += 1
-                            continue
-                        yield text
-                        yielded += 1
-                        doc_idx += 1
-                        if max_docs is not None and yielded >= max_docs:
-                            return
+                            if max_docs is not None and yielded >= max_docs:
+                                return
                     break
                 except Exception as e:
                     if attempt == 2:
