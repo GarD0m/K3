@@ -8,7 +8,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from tqdm import tqdm
-from device_utils import autocast_ctx, empty_cache, get_device_info, get_peak_mem_gb, mark_step, reset_peak_mem
+from device_utils import autocast_ctx, empty_cache, get_device_info, get_peak_mem_gb, mark_step, reset_peak_mem, set_seed
+from methods import ROW_NORM_MODES, STAT_METHOD_NAMES, make_run_name
 from models import JEPAPredictorModel
 from stats_utils import load_stat_matrices
 from stream_data import StreamingTokenBatcher, get_multi_style_shards
@@ -243,8 +244,10 @@ def fit_linear_adapter_readout(
 
 
 def run_jepa(
+    run_name: str,
     stat_name: str,
     alpha: float,
+    row_norm: str,
     train_shards: list[str],
     tokenizer_path: str,
     val_data: np.ndarray,
@@ -258,21 +261,32 @@ def run_jepa(
     backend: str,
     amp_dtype: torch.dtype,
     save_final: bool = True,
+    save_every: int = 1000,
     ckpt_dir: str = "artifacts/checkpoints/jepa",
     local_bin: str | None = None,
+    seed: int = 42,
 ):
-    print(f"\n=== Running Pure JEPA Predictor: {stat_name} (alpha={alpha}) ===")
+    print(
+        f"\n=== Running Pure JEPA Predictor: {run_name} "
+        f"(stat={stat_name}, alpha={alpha:g}, row_norm={row_norm}, seed={seed}) ==="
+    )
     empty_cache(backend)
     reset_peak_mem(backend)
-    torch.manual_seed(42)
+    set_seed(seed)
 
-    E, W_head, unigram_logp = load_stat_matrices(stat_name, alpha=alpha, normalize="rms")
+    E, W_head, unigram_logp = load_stat_matrices(
+        stat_name,
+        alpha=alpha,
+        normalize="rms",
+        row_norm=row_norm,
+    )
     model = JEPAPredictorModel(
         init_E=E,
         d_inner=512,
-        n_layers=6,
+        n_layers=8,
         n_heads=8,
-        d_ff=1536,
+        n_kv_heads=2,
+        d_ff=1280,
         max_seq_len=seq_len,
     ).to(device=device, dtype=amp_dtype)
 
@@ -287,9 +301,9 @@ def run_jepa(
     t0 = time.time()
     warmup_steps = min(1000, max(1, steps // 50))
     if local_bin is not None:
-        batcher = LocalMemmapBatcher(local_bin, micro_batch, seq_len, seed=42)
+        batcher = LocalMemmapBatcher(local_bin, micro_batch, seq_len, seed=seed)
     else:
-        batcher = StreamingTokenBatcher(train_shards, tokenizer_path, micro_batch, seq_len, seed=42)
+        batcher = StreamingTokenBatcher(train_shards, tokenizer_path, micro_batch, seq_len, seed=seed)
 
     pbar = tqdm(range(steps), desc=f"jepa:{stat_name}", dynamic_ncols=True)
     try:
@@ -340,6 +354,22 @@ def run_jepa(
                     f"zero_ppl={metrics['zero_param_readout_ppl']:.1f} | time={elapsed:.1f}s"
                 )
                 history.append({"step": step + 1, "train_loss": accum_loss, "elapsed_s": elapsed, **metrics})
+
+            if save_final and save_every > 0 and (step + 1) % save_every == 0:
+                os.makedirs(ckpt_dir, exist_ok=True)
+                step_ckpt = os.path.join(ckpt_dir, f"{stat_name}_step_{step+1:06d}.pt")
+                trainable_state = {k: v.detach().cpu() for k, v in model.named_parameters() if v.requires_grad}
+                torch.save(
+                    {
+                        "step": step + 1,
+                        "stat_name": stat_name,
+                        "alpha": alpha,
+                        "history": history,
+                        "model_state": trainable_state,
+                    },
+                    step_ckpt,
+                )
+                tqdm.write(f"  [ckpt] saved {step_ckpt}")
     finally:
         batcher.close()
 
@@ -354,13 +384,15 @@ def run_jepa(
     final_metrics = history[-1]
     if save_final:
         os.makedirs(ckpt_dir, exist_ok=True)
-        ckpt_path = os.path.join(ckpt_dir, f"{stat_name}_final.pt")
+        ckpt_path = os.path.join(ckpt_dir, f"{run_name}_final.pt")
         trainable_state = {k: v.detach().cpu() for k, v in model.named_parameters() if v.requires_grad}
         torch.save(
             {
                 "step": steps,
+                "run_name": run_name,
                 "stat_name": stat_name,
                 "alpha": alpha,
+                "row_norm": row_norm,
                 "final_metrics": final_metrics,
                 "linear_adapter_readout_ppl": adapter_ppl,
                 "history": history,
@@ -374,8 +406,10 @@ def run_jepa(
     empty_cache(backend)
 
     return {
+        "run_name": run_name,
         "stat_name": stat_name,
         "alpha": alpha,
+        "row_norm": row_norm,
         "final_r2": final_metrics["r2"],
         "final_cos_sim": final_metrics["cos_sim"],
         "recall_1": final_metrics["recall_1"],
@@ -397,6 +431,7 @@ def main():
     parser.add_argument("--ckpt_dir", type=str, default="artifacts/checkpoints/jepa")
     parser.add_argument("--steps", type=int, default=10000)
     parser.add_argument("--eval_every", type=int, default=100)
+    parser.add_argument("--save_every", type=int, default=1000)
     parser.add_argument("--micro_batch", type=int, default=None)
     parser.add_argument("--seq_len", type=int, default=1024)
     parser.add_argument("--grad_accum", type=int, default=None)
@@ -405,9 +440,12 @@ def main():
         "--mode",
         type=str,
         default="all",
-        choices=["all", "random_ortho", "spmi_svd", "multi_horizon_svd", "hellinger_svd", "cca_svd"],
+        choices=["all", *STAT_METHOD_NAMES],
     )
+    parser.add_argument("--alpha", type=float, default=0.5, help="Singular value power S^alpha")
+    parser.add_argument("--row_norm", type=str, default="none", choices=ROW_NORM_MODES)
     parser.add_argument("--local_bin", type=str, default=None)
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     device, backend, amp_dtype = get_device_info()
@@ -430,13 +468,15 @@ def main():
     else:
         results = {}
 
-    all_methods = ["random_ortho", "spmi_svd", "multi_horizon_svd", "hellinger_svd", "cca_svd"]
-    methods = all_methods if args.mode == "all" else [args.mode]
+    methods = STAT_METHOD_NAMES if args.mode == "all" else [args.mode]
     for name in methods:
-        results[name] = run_jepa(
-            name, 0.5, train_shards, args.tokenizer, val_data, args.steps, args.eval_every,
+        sv_tag = make_run_name(name, "both", True, args.alpha, args.row_norm)
+        run_key = name if sv_tag == f"{name}_frz" else sv_tag.replace("_frz", "", 1)
+        results[run_key] = run_jepa(
+            run_key, name, args.alpha, args.row_norm,
+            train_shards, args.tokenizer, val_data, args.steps, args.eval_every,
             args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-            device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir, local_bin=args.local_bin,
+            device, backend, amp_dtype, save_final=True, save_every=args.save_every, ckpt_dir=args.ckpt_dir, local_bin=args.local_bin, seed=args.seed,
         )
         with open(args.out_json, "w") as f:
             json.dump(results, f, indent=2)

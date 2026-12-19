@@ -1,6 +1,7 @@
 *.parquet
 artifacts/data/train.bin
 artifacts/data/stats_train.bin
+artifacts/shards.json
 artifacts/checkpoints/
 __pycache__/
 *.pyc

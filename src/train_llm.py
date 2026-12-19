@@ -5,8 +5,16 @@ import os
 import time
 import numpy as np
 import torch
+from tokenizers import Tokenizer
 from tqdm import tqdm
-from device_utils import autocast_ctx, empty_cache, get_device_info, get_peak_mem_gb, mark_step, reset_peak_mem
+from device_utils import autocast_ctx, empty_cache, get_device_info, get_peak_mem_gb, mark_step, reset_peak_mem, set_seed
+from methods import (
+    CORE_RUNS,
+    FREEZE_MODES,
+    INIT_MODES,
+    ROW_NORM_MODES,
+    make_run_name,
+)
 from models import LLMModel
 from stats_utils import load_stat_matrices
 from stream_data import StreamingTokenBatcher, get_multi_style_shards
@@ -73,13 +81,53 @@ def lr_schedule(step: int, total_steps: int, warmup_steps: int, max_lr: float, m
     return max_lr
 
 
-def run_experiment(
-    run_name: str,
-    stat_name: str | None,
+def compute_tied_scale(W: torch.Tensor, coeff: float = 2.0) -> float:
+    """Closed-form scale: coeff * sqrt(V) / ||W||_F = coeff / (sqrt(d_io) * RMS(W))."""
+    vocab_size = W.shape[0]
+    frob_norm = float(W.float().norm().item())
+    return coeff * math.sqrt(vocab_size) / (frob_norm + 1e-8)
+
+
+def prepare_init_weights(
+    init: str,
     alpha: float,
-    freeze_emb: bool,
+    row_norm: str,
     freeze_head: bool,
     tied: bool,
+    learn_logit_scale: bool = False,
+    logit_scale: float | None = None,
+):
+    """Load statistical weights; keep RMS=1.0 + ls_init=scale when learn_logit_scale, else fold scale into E/W."""
+    if init == "random":
+        return None, None, None, (float(logit_scale) if logit_scale is not None else 1.0)
+
+    E, W_head, unigram_logp = load_stat_matrices(
+        init,
+        alpha=alpha,
+        normalize="rms",
+        row_norm=row_norm,
+    )
+    scale_E = float(logit_scale) if logit_scale is not None else compute_tied_scale(E)
+    scale_W = float(logit_scale) if logit_scale is not None else compute_tied_scale(W_head)
+    if learn_logit_scale:
+        init_E = E
+        init_W = None if tied else W_head
+        ls_init = scale_E if tied else scale_W
+    else:
+        init_E = E * scale_E
+        init_W = None if tied else (W_head * scale_W)
+        ls_init = 1.0
+    head_bias = unigram_logp if freeze_head else None
+    return init_E, init_W, head_bias, ls_init
+
+
+def run_experiment(
+    run_name: str,
+    init: str,
+    freeze: str,
+    tied: bool,
+    alpha: float,
+    row_norm: str,
     train_shards: list[str],
     tokenizer_path: str,
     val_data: np.ndarray,
@@ -93,38 +141,58 @@ def run_experiment(
     backend: str,
     amp_dtype: torch.dtype,
     save_final: bool = True,
+    save_every: int = 1000,
     ckpt_dir: str = "artifacts/checkpoints/llm",
     local_bin: str | None = None,
+    seed: int = 42,
+    logit_scale: float | None = None,
 ):
-    print(f"\n=== Running LLM: {run_name} ===")
+    freeze_emb = freeze in ("both", "both_ls", "emb")
+    freeze_head = freeze in ("both", "both_ls", "head", "head_ls")
+    learn_logit_scale = freeze in ("both_ls", "head_ls")
+    if freeze in ("emb", "head", "head_ls"):
+        tied = False
+
+    print(
+        f"\n=== Running LLM: {run_name} "
+        f"(init={init}, freeze={freeze}, tied={tied}, alpha={alpha:g}, row_norm={row_norm}, seed={seed}) ==="
+    )
     empty_cache(backend)
     reset_peak_mem(backend)
-    torch.manual_seed(42)
+    set_seed(seed)
 
-    init_E = None
-    init_W = None
-    unigram_logp = None
-    if stat_name is not None:
-        E, W_head, unigram_logp = load_stat_matrices(stat_name, alpha=alpha, normalize="rms")
-        init_E = E if freeze_emb else None
-        init_W = W_head if freeze_head else None
-        if not freeze_head:
-            unigram_logp = None
+    init_E, init_W, head_bias, ls_init = prepare_init_weights(
+        init=init,
+        alpha=alpha,
+        row_norm=row_norm,
+        freeze_head=freeze_head,
+        tied=tied,
+        learn_logit_scale=learn_logit_scale,
+        logit_scale=logit_scale,
+    )
+
+    if init_E is not None:
+        vocab_size = init_E.shape[0]
+    else:
+        vocab_size = Tokenizer.from_file(tokenizer_path).get_vocab_size()
 
     model = LLMModel(
-        vocab_size=8192,
+        vocab_size=vocab_size,
         d_io=1024,
         d_inner=512,
-        n_layers=6,
+        n_layers=8,
         n_heads=8,
-        d_ff=1536,
+        n_kv_heads=2,
+        d_ff=1280,
         max_seq_len=seq_len,
         init_E=init_E,
         init_W_head=init_W,
-        unigram_logp=unigram_logp,
+        unigram_logp=head_bias,
         freeze_emb=freeze_emb,
         freeze_head=freeze_head,
         tied=tied,
+        learn_logit_scale=learn_logit_scale,
+        logit_scale_init=ls_init,
     ).to(device=device, dtype=amp_dtype)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
@@ -142,9 +210,9 @@ def run_experiment(
     t0 = time.time()
     warmup_steps = min(1000, max(1, steps // 50))
     if local_bin is not None:
-        batcher = LocalMemmapBatcher(local_bin, micro_batch, seq_len, seed=42)
+        batcher = LocalMemmapBatcher(local_bin, micro_batch, seq_len, seed=seed)
     else:
-        batcher = StreamingTokenBatcher(train_shards, tokenizer_path, micro_batch, seq_len, seed=42)
+        batcher = StreamingTokenBatcher(train_shards, tokenizer_path, micro_batch, seq_len, seed=seed)
 
     pbar = tqdm(range(steps), desc=run_name, dynamic_ncols=True)
     try:
@@ -186,26 +254,51 @@ def run_experiment(
                 val_loss, val_ppl = evaluate_llm(model, val_data, seq_len, device, backend, amp_dtype)
                 elapsed = time.time() - t0
                 vram_gb = get_peak_mem_gb(backend, device)
+                cur_ls = float(model.logit_scale.item()) if model.logit_scale is not None else None
+                ls_str = f" | ls={cur_ls:.4f}" if cur_ls is not None else ""
                 tqdm.write(
                     f"  step {step+1:6d}/{steps} | train_loss={accum_loss:.4f} | "
-                    f"val_loss={val_loss:.4f} | val_ppl={val_ppl:7.2f} | "
+                    f"val_loss={val_loss:.4f} | val_ppl={val_ppl:7.2f}{ls_str} | "
                     f"mem={vram_gb:.2f}GB | time={elapsed:.1f}s"
                 )
-                history.append(
+                entry = {
+                    "step": step + 1,
+                    "train_loss": accum_loss,
+                    "val_loss": val_loss,
+                    "val_ppl": val_ppl,
+                    "elapsed_s": elapsed,
+                }
+                if cur_ls is not None:
+                    entry["logit_scale"] = cur_ls
+                history.append(entry)
+
+            if save_final and save_every > 0 and (step + 1) % save_every == 0:
+                os.makedirs(ckpt_dir, exist_ok=True)
+                step_ckpt = os.path.join(ckpt_dir, f"{run_name}_step_{step+1:06d}.pt")
+                trainable_state = {k: v.detach().cpu() for k, v in model.named_parameters() if v.requires_grad}
+                torch.save(
                     {
                         "step": step + 1,
-                        "train_loss": accum_loss,
-                        "val_loss": val_loss,
-                        "val_ppl": val_ppl,
-                        "elapsed_s": elapsed,
-                    }
+                        "run_name": run_name,
+                        "init": init,
+                        "freeze": freeze,
+                        "tied": tied,
+                        "alpha": alpha,
+                        "row_norm": row_norm,
+                        "history": history,
+                        "model_state": trainable_state,
+                    },
+                    step_ckpt,
                 )
+                tqdm.write(f"  [ckpt] saved {step_ckpt}")
     finally:
         batcher.close()
 
     peak_vram = get_peak_mem_gb(backend, device)
     total_time = time.time() - t0
     final_ppl = history[-1]["val_ppl"]
+
+    final_ls = float(model.logit_scale.item()) if model.logit_scale is not None else None
 
     if save_final:
         os.makedirs(ckpt_dir, exist_ok=True)
@@ -215,11 +308,14 @@ def run_experiment(
             {
                 "step": steps,
                 "run_name": run_name,
-                "stat_name": stat_name,
-                "alpha": alpha,
-                "freeze_emb": freeze_emb,
-                "freeze_head": freeze_head,
+                "init": init,
+                "freeze": freeze,
                 "tied": tied,
+                "alpha": alpha,
+                "row_norm": row_norm,
+                "seed": seed,
+                "logit_scale_init": ls_init if learn_logit_scale else None,
+                "final_logit_scale": final_ls,
                 "final_val_ppl": final_ppl,
                 "history": history,
                 "model_state": trainable_state,
@@ -233,11 +329,14 @@ def run_experiment(
 
     return {
         "run_name": run_name,
-        "stat_name": stat_name,
-        "alpha": alpha,
-        "freeze_emb": freeze_emb,
-        "freeze_head": freeze_head,
+        "init": init,
+        "freeze": freeze,
         "tied": tied,
+        "alpha": alpha,
+        "row_norm": row_norm,
+        "seed": seed,
+        "logit_scale_init": ls_init if learn_logit_scale else None,
+        "final_logit_scale": final_ls,
         "n_trainable": n_trainable,
         "final_val_ppl": final_ppl,
         "final_val_loss": history[-1]["val_loss"],
@@ -255,36 +354,27 @@ def main():
     parser.add_argument("--ckpt_dir", type=str, default="artifacts/checkpoints/llm")
     parser.add_argument("--steps", type=int, default=10000)
     parser.add_argument("--eval_every", type=int, default=100)
+    parser.add_argument("--save_every", type=int, default=1000)
     parser.add_argument("--micro_batch", type=int, default=None)
     parser.add_argument("--seq_len", type=int, default=1024)
     parser.add_argument("--grad_accum", type=int, default=None)
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument(
-        "--mode",
-        type=str,
-        default="all",
-        choices=[
-            "all",
-            "e2e_tied",
-            "e2e_untied",
-            "random_ortho_both_frozen",
-            "spmi_svd_both_frozen",
-            "multi_horizon_svd_both_frozen",
-            "hellinger_svd_both_frozen",
-            "cca_svd_both_frozen",
-            "ablation_enc_only",
-            "ablation_head_only",
-            "ablation_alpha0",
-        ],
-    )
-    parser.add_argument("--stat_name", type=str, default="spmi_svd")
+    parser.add_argument("--init", type=str, default="random", choices=INIT_MODES)
+    parser.add_argument("--freeze", type=str, default="none", choices=FREEZE_MODES)
+    parser.add_argument("--untied", action="store_true", help="Untie emb and head weights")
+    parser.add_argument("--alpha", type=float, default=0.5, help="Singular value power S^alpha")
+    parser.add_argument("--row_norm", type=str, default="none", choices=ROW_NORM_MODES)
+    parser.add_argument("--logit_scale", type=float, default=None, help="Override auto scale (default: 2*sqrt(V)/||E||_F ~ 0.0625)")
+    parser.add_argument("--run_name", type=str, default=None, help="Override auto-generated run name")
+    parser.add_argument("--run_all", action="store_true", help="Run all core comparison configs")
     parser.add_argument("--local_bin", type=str, default=None)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--smoke_test", action="store_true")
     args = parser.parse_args()
 
     device, backend, amp_dtype = get_device_info()
     if args.micro_batch is None:
-        args.micro_batch = 64 if backend == "tpu" else 8
+        args.micro_batch = 32 if backend == "tpu" else 8
     if args.grad_accum is None:
         args.grad_accum = 1 if backend == "tpu" else 4
     print(
@@ -297,17 +387,17 @@ def main():
 
     if args.smoke_test:
         mem_limit = 15.0 if backend == "tpu" else 3.8
-        for name, stat, fe, fh, tied in [
-            ("smoke_e2e_tied", None, False, False, True),
-            ("smoke_e2e_untied", None, False, False, False),
-            ("smoke_spmi_both_frozen", "spmi_svd", True, True, False),
+        for name, init_m, frz_m in [
+            ("smoke_e2e", "random", "none"),
+            ("smoke_bi_multi_frz", "bi_multi", "both"),
         ]:
             res = run_experiment(
-                name, stat, 0.5, fe, fh, tied, train_shards, args.tokenizer, val_data,
+                name, init_m, frz_m, True, 0.5, "none",
+                train_shards, args.tokenizer, val_data,
                 steps=20, eval_every=20, micro_batch=args.micro_batch,
                 seq_len=args.seq_len, grad_accum=args.grad_accum, lr=args.lr,
-                device=device, backend=backend, amp_dtype=amp_dtype, save_final=False,
-                local_bin=args.local_bin,
+                device=device, backend=backend, amp_dtype=amp_dtype, save_final=False, save_every=0,
+                local_bin=args.local_bin, seed=args.seed,
             )
             assert res["peak_vram_gb"] < mem_limit, f"Mem too high: {res['peak_vram_gb']}"
         print("\nSmoke test PASSED!")
@@ -320,67 +410,29 @@ def main():
     else:
         results = {}
 
-    core_configs = [
-        ("e2e_tied", None, 0.5, False, False, True),
-        ("e2e_untied", None, 0.5, False, False, False),
-        ("random_ortho_both_frozen", "random_ortho", 0.5, True, True, False),
-        ("spmi_svd_both_frozen", "spmi_svd", 0.5, True, True, False),
-        ("multi_horizon_svd_both_frozen", "multi_horizon_svd", 0.5, True, True, False),
-        ("hellinger_svd_both_frozen", "hellinger_svd", 0.5, True, True, False),
-        ("cca_svd_both_frozen", "cca_svd", 0.5, True, True, False),
-    ]
-    core_map = {c[0]: c for c in core_configs}
-
-    if args.mode == "all":
-        for rname, sname, alpha, fe, fh, tied in core_configs:
+    if args.run_all:
+        for cfg in CORE_RUNS:
+            tied = bool(cfg["tied"])
+            rname = make_run_name(str(cfg["init"]), str(cfg["freeze"]), tied, float(cfg["alpha"]), str(cfg["row_norm"]))
             results[rname] = run_experiment(
-                rname, sname, alpha, fe, fh, tied, train_shards, args.tokenizer, val_data,
+                rname, str(cfg["init"]), str(cfg["freeze"]), tied, float(cfg["alpha"]), str(cfg["row_norm"]),
+                train_shards, args.tokenizer, val_data,
                 args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-                device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir, local_bin=args.local_bin,
-            )
-            with open(args.out_json, "w") as f:
-                json.dump(results, f, indent=2)
-
-        stat_runs = [
-            "spmi_svd_both_frozen",
-            "multi_horizon_svd_both_frozen",
-            "hellinger_svd_both_frozen",
-            "cca_svd_both_frozen",
-        ]
-        best_run = min(stat_runs, key=lambda k: results[k]["final_val_ppl"])
-        best_stat = results[best_run]["stat_name"]
-        print(f"\n>>> Best statistical method: {best_stat} (val_ppl={results[best_run]['final_val_ppl']:.2f}). Running ablations...")
-
-        ablation_configs = [
-            (f"{best_stat}_enc_only_frozen", best_stat, 0.5, True, False, False),
-            (f"{best_stat}_head_only_frozen", best_stat, 0.5, False, True, False),
-            (f"{best_stat}_both_frozen_alpha0", best_stat, 0.0, True, True, False),
-        ]
-        for rname, sname, alpha, fe, fh, tied in ablation_configs:
-            results[rname] = run_experiment(
-                rname, sname, alpha, fe, fh, tied, train_shards, args.tokenizer, val_data,
-                args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-                device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir, local_bin=args.local_bin,
+                device, backend, amp_dtype, save_final=True, save_every=args.save_every, ckpt_dir=args.ckpt_dir, local_bin=args.local_bin, seed=args.seed,
             )
             with open(args.out_json, "w") as f:
                 json.dump(results, f, indent=2)
     else:
-        if args.mode in core_map:
-            cfg = core_map[args.mode]
-        elif args.mode == "ablation_enc_only":
-            cfg = (f"{args.stat_name}_enc_only_frozen", args.stat_name, 0.5, True, False, False)
-        elif args.mode == "ablation_head_only":
-            cfg = (f"{args.stat_name}_head_only_frozen", args.stat_name, 0.5, False, True, False)
-        elif args.mode == "ablation_alpha0":
-            cfg = (f"{args.stat_name}_both_frozen_alpha0", args.stat_name, 0.0, True, True, False)
-        else:
-            raise ValueError(f"Unknown mode: {args.mode}")
-
-        rname, sname, alpha, fe, fh, tied = cfg
+        tied = (not args.untied) and (args.freeze not in ("emb", "head", "head_ls"))
+        rname = args.run_name or make_run_name(
+            args.init, args.freeze, tied, args.alpha, args.row_norm, args.logit_scale
+        )
         results[rname] = run_experiment(
-            rname, sname, alpha, fe, fh, tied, train_shards, args.tokenizer, val_data,
+            rname, args.init, args.freeze, tied, args.alpha, args.row_norm,
+            train_shards, args.tokenizer, val_data,
             args.steps, args.eval_every, args.micro_batch, args.seq_len, args.grad_accum, args.lr,
-            device, backend, amp_dtype, save_final=True, ckpt_dir=args.ckpt_dir, local_bin=args.local_bin,
+            device, backend, amp_dtype, save_final=True, save_every=args.save_every, ckpt_dir=args.ckpt_dir, local_bin=args.local_bin, seed=args.seed,
+            logit_scale=args.logit_scale,
         )
         with open(args.out_json, "w") as f:
             json.dump(results, f, indent=2)

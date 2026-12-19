@@ -27,7 +27,7 @@ def stream_local_parquet_docs(parquet_path: str, start_doc: int = 0, max_docs: i
                 return
 
 
-def train_tokenizer(doc_iter, out_path: str, vocab_size: int = 8192):
+def train_tokenizer(doc_iter, out_path: str, vocab_size: int = 16384):
     print(f"[Tokenizer] Training {vocab_size} ByteLevel BPE...")
     t0 = time.time()
     tokenizer = Tokenizer(models.BPE())
@@ -57,60 +57,80 @@ def encode_stream(doc_iter, tokenizer: Tokenizer, out_path: str, max_tokens: int
     total_tokens = 0
     docs_used = 0
     batch_texts = []
+    flush_threshold = 1_000_000
 
     t0 = time.time()
     pbar = tqdm(total=max_tokens, desc=desc, unit="tok", unit_scale=True)
 
-    for text in doc_iter:
-        batch_texts.append(text)
-        if len(batch_texts) >= 256:
+    with open(out_path, "wb") as f_out:
+        def flush_buf():
+            if tokens_buf:
+                np.array(tokens_buf, dtype=np.uint16).tofile(f_out)
+                tokens_buf.clear()
+
+        for text in doc_iter:
+            batch_texts.append(text)
+            if len(batch_texts) >= 256:
+                encodings = tokenizer.encode_batch(batch_texts)
+                for enc in encodings:
+                    ids = enc.ids
+                    if not ids:
+                        continue
+                    remaining = max_tokens - total_tokens
+                    if remaining <= 0:
+                        break
+                    doc_toks = ids + [eos_id]
+                    if len(doc_toks) > remaining:
+                        doc_toks = doc_toks[:remaining]
+                    tokens_buf.extend(doc_toks)
+                    docs_used += 1
+                    added = len(doc_toks)
+                    total_tokens += added
+                    pbar.update(added)
+                    if total_tokens >= max_tokens:
+                        break
+                batch_texts.clear()
+                if len(tokens_buf) >= flush_threshold:
+                    flush_buf()
+                if total_tokens >= max_tokens:
+                    break
+
+        if batch_texts and total_tokens < max_tokens:
             encodings = tokenizer.encode_batch(batch_texts)
             for enc in encodings:
                 ids = enc.ids
                 if not ids:
                     continue
-                tokens_buf.extend(ids)
-                tokens_buf.append(eos_id)
+                remaining = max_tokens - total_tokens
+                if remaining <= 0:
+                    break
+                doc_toks = ids + [eos_id]
+                if len(doc_toks) > remaining:
+                    doc_toks = doc_toks[:remaining]
+                tokens_buf.extend(doc_toks)
                 docs_used += 1
-                added = len(ids) + 1
+                added = len(doc_toks)
                 total_tokens += added
                 pbar.update(added)
                 if total_tokens >= max_tokens:
                     break
-            batch_texts.clear()
-            if total_tokens >= max_tokens:
-                break
 
-    if batch_texts and total_tokens < max_tokens:
-        encodings = tokenizer.encode_batch(batch_texts)
-        for enc in encodings:
-            ids = enc.ids
-            if not ids:
-                continue
-            tokens_buf.extend(ids)
-            tokens_buf.append(eos_id)
-            docs_used += 1
-            added = len(ids) + 1
-            total_tokens += added
-            pbar.update(added)
-            if total_tokens >= max_tokens:
-                break
+        flush_buf()
 
     pbar.close()
-    arr = np.array(tokens_buf[:max_tokens], dtype=np.uint16)
-    arr.tofile(out_path)
-    print(f"[{desc}] Saved {len(arr):,} tokens from {docs_used:,} docs to {out_path} in {time.time() - t0:.1f}s")
-    return len(arr), docs_used
+    print(f"[{desc}] Saved {total_tokens:,} tokens from {docs_used:,} docs to {out_path} in {time.time() - t0:.1f}s")
+    return total_tokens, docs_used
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--vocab_size", type=int, default=8192)
-    parser.add_argument("--bpe_docs", type=int, default=50000)
+    parser.add_argument("--vocab_size", type=int, default=16384)
+    parser.add_argument("--bpe_docs", type=int, default=100000)
     parser.add_argument("--val_docs", type=int, default=5000)
     parser.add_argument("--max_val_tokens", type=int, default=2_000_000)
-    parser.add_argument("--max_stats_tokens", type=int, default=100_000_000)
+    parser.add_argument("--max_stats_tokens", type=int, default=1_000_000_000)
     parser.add_argument("--local_parquet", type=str, default=None)
+    parser.add_argument("--skip_stats_bin", action="store_true", help="Skip writing stats_train.bin (use streaming in build_stats.py)")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
@@ -139,11 +159,14 @@ def main():
     else:
         print(f"[val] Exists: {val_path}")
 
-    stats_path = "artifacts/data/stats_train.bin"
-    if args.overwrite or not os.path.exists(stats_path):
-        encode_stream(stats_iter, tokenizer, stats_path, max_tokens=args.max_stats_tokens, desc="Encode stats_train")
+    if args.skip_stats_bin:
+        print("[stats_train] Skipped (--skip_stats_bin)")
     else:
-        print(f"[stats_train] Exists: {stats_path}")
+        stats_path = "artifacts/data/stats_train.bin"
+        if args.overwrite or not os.path.exists(stats_path):
+            encode_stream(stats_iter, tokenizer, stats_path, max_tokens=args.max_stats_tokens, desc="Encode stats_train")
+        else:
+            print(f"[stats_train] Exists: {stats_path}")
 
 
 if __name__ == "__main__":

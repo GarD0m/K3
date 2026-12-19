@@ -1,87 +1,70 @@
 {
-  "random_ortho": {
-    "effective_rank_S": 1024.000507785036,
+  "gram_spmi_svd": {
+    "effective_rank_S": 408.44381862329357,
     "alpha_0.5": {
-      "anisotropy_E": -9.06972040707854e-06,
-      "anisotropy_W": -1.1874223244434717e-06,
-      "unigram_val_ppl": 1408.1048482046956,
-      "zero_shot_bigram_ppl": 1457.8561165750457,
+      "anisotropy_E": 0.010224677768571786,
+      "anisotropy_W": 0.010224677768571786,
+      "unigram_val_ppl": 1698.4986622608421,
+      "zero_shot_bigram_ppl": 1820.6419623519305,
       "best_tau": 0.0
     },
     "alpha_0.0": {
-      "anisotropy_E": -9.06972040707854e-06,
-      "anisotropy_W": -1.1874223244434717e-06,
-      "unigram_val_ppl": 1408.1048482046956,
-      "zero_shot_bigram_ppl": 1457.8561165750457,
+      "anisotropy_E": 0.001365402916301901,
+      "anisotropy_W": 0.07182169991245622,
+      "unigram_val_ppl": 1698.4986622608421,
+      "zero_shot_bigram_ppl": 1820.6419623519305,
       "best_tau": 0.0
     }
   },
-  "spmi_svd": {
-    "effective_rank_S": 387.8552970129444,
+  "gram_bwd_spmi_svd": {
+    "effective_rank_S": 408.44381862329357,
     "alpha_0.5": {
-      "anisotropy_E": 0.009442469281515757,
-      "anisotropy_W": 0.007533698001344422,
-      "unigram_val_ppl": 1408.1048482046956,
-      "zero_shot_bigram_ppl": 368.6037512563119,
-      "best_tau": 0.01
+      "anisotropy_E": 0.0077341190126313155,
+      "anisotropy_W": 0.0077341190126313155,
+      "unigram_val_ppl": 1698.4986622608421,
+      "zero_shot_bigram_ppl": 1820.6419623519305,
+      "best_tau": 0.0
     },
     "alpha_0.0": {
-      "anisotropy_E": 0.001214996902748249,
-      "anisotropy_W": 0.05392701038019009,
-      "unigram_val_ppl": 1408.1048482046956,
-      "zero_shot_bigram_ppl": 389.6612522757481,
-      "best_tau": 0.01
+      "anisotropy_E": 0.001624096472064157,
+      "anisotropy_W": 0.04859897136068034,
+      "unigram_val_ppl": 1698.4986622608421,
+      "zero_shot_bigram_ppl": 1820.6419623519305,
+      "best_tau": 0.0
     }
   },
-  "multi_horizon_svd": {
-    "effective_rank_S": 360.3515895777928,
+  "gram_bi_spmi_svd": {
+    "effective_rank_S": 376.2624421328155,
     "alpha_0.5": {
-      "anisotropy_E": 0.01262799368434217,
-      "anisotropy_W": 0.010191961214982491,
-      "unigram_val_ppl": 1408.1048482046956,
-      "zero_shot_bigram_ppl": 429.4477152409339,
-      "best_tau": 0.01
+      "anisotropy_E": 0.011090274629502251,
+      "anisotropy_W": 0.011090274629502251,
+      "unigram_val_ppl": 1698.4986622608421,
+      "zero_shot_bigram_ppl": 1820.6419623519305,
+      "best_tau": 0.0
     },
     "alpha_0.0": {
-      "anisotropy_E": 0.0010639553175025012,
-      "anisotropy_W": 0.09384500062531266,
-      "unigram_val_ppl": 1408.1048482046956,
-      "zero_shot_bigram_ppl": 470.0211895222673,
-      "best_tau": 0.01
+      "anisotropy_E": 0.0012545420659548525,
+      "anisotropy_W": 0.08825707384942472,
+      "unigram_val_ppl": 1698.4986622608421,
+      "zero_shot_bigram_ppl": 1820.6419623519305,
+      "best_tau": 0.0
     }
   },
-  "hellinger_svd": {
-    "effective_rank_S": 116.002811242191,
+  "gram_bi_multi_spmi_svd": {
+    "effective_rank_S": 289.6789307434141,
     "alpha_0.5": {
-      "anisotropy_E": 0.027969859929964983,
-      "anisotropy_W": 0.011477186835605302,
-      "unigram_val_ppl": 1408.1048482046956,
-      "zero_shot_bigram_ppl": 753.7042125545613,
+      "anisotropy_E": 0.014754756284392196,
+      "anisotropy_W": 0.014754756284392196,
+      "unigram_val_ppl": 1698.4986622608421,
+      "zero_shot_bigram_ppl": 1704.4064777489252,
       "best_tau": 0.002
     },
     "alpha_0.0": {
-      "anisotropy_E": 0.0014114611016445722,
-      "anisotropy_W": 0.0845329696098049,
-      "unigram_val_ppl": 1408.1048482046956,
-      "zero_shot_bigram_ppl": 758.9564855374686,
-      "best_tau": 0.003
-    }
-  },
-  "cca_svd": {
-    "effective_rank_S": 798.9703691567859,
-    "alpha_0.5": {
-      "anisotropy_E": 0.03637711043021511,
-      "anisotropy_W": 0.053059197567533765,
-      "unigram_val_ppl": 1408.1048482046956,
-      "zero_shot_bigram_ppl": 1005.4539845784631,
-      "best_tau": 0.001
-    },
-    "alpha_0.0": {
-      "anisotropy_E": 0.01727414488494247,
-      "anisotropy_W": 0.1083387787643822,
-      "unigram_val_ppl": 1408.1048482046956,
-      "zero_shot_bigram_ppl": 1005.4539845784631,
-      "best_tau": 0.001
+      "anisotropy_E": 0.0010433083973627438,
+      "anisotropy_W": 0.1495747248624312,
+      "unigram_val_ppl": 1698.4986622608421,
+      "zero_shot_bigram_ppl": 1716.2838269077304,
+      "best_tau": 0.002
     }
   }
 }

@@ -6,6 +6,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from device_utils import get_device_info, mark_step
+from methods import STAT_METHOD_NAMES
 from stats_utils import load_stat_matrices
 
 
@@ -98,7 +99,7 @@ def main():
     val_tokens = np.memmap(args.val_bin, dtype=np.uint16, mode="r")
     device, backend, matmul_dtype = get_device_info()
     print(f"Device={device}, backend={backend}, dtype={matmul_dtype}")
-    methods = ["random_ortho", "spmi_svd", "multi_horizon_svd", "hellinger_svd", "cca_svd"]
+    methods = STAT_METHOD_NAMES
 
     results = {}
     for name in methods:

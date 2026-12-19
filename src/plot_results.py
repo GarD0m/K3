@@ -10,19 +10,10 @@ def plot_llm_curves(llm_json: str, out_png: str):
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
 
-    core_keys = [
-        "e2e_tied",
-        "e2e_untied",
-        "random_ortho_both_frozen",
-        "spmi_svd_both_frozen",
-        "multi_horizon_svd_both_frozen",
-        "hellinger_svd_both_frozen",
-        "cca_svd_both_frozen",
-    ]
-    for k in core_keys:
-        if k not in data:
+    for k, entry in data.items():
+        hist = entry.get("history", [])
+        if not hist:
             continue
-        hist = data[k]["history"]
         steps = [h["step"] for h in hist]
         ppls = [h["val_ppl"] for h in hist]
         ax1.plot(steps, ppls, marker="o", label=f"{k} ({ppls[-1]:.1f})")
